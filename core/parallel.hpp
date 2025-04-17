@@ -12,12 +12,35 @@
 #include <queue>
 #include <unistd.h>
 #include <vector>
+#include <thread>
+
+
+class SpinLock {
+  public:
+      SpinLock() : flag(ATOMIC_FLAG_INIT) {}
+  
+      void lock() {
+          // 使用test_and_set进行自旋，直到成功获取锁
+          while (flag.test_and_set(std::memory_order_acquire)) {
+              // 自旋等待，直到锁可用
+          }
+      }
+  
+      void unlock() {
+          // 释放锁
+          flag.clear(std::memory_order_release);
+      }
+  
+  private:
+      std::atomic_flag flag;
+  };
 
 class TaskQueue {
 public:
   std::queue<std::function<void()>> tasks;
   std::mutex mutex;
   std::condition_variable condition;
+  // SpinLock lock;
 };
 
 class ThreadPool {
@@ -41,6 +64,7 @@ public:
         std::lock_guard<std::mutex> lock(task_queues[i].mutex);
         stop = true;
         task_queues[i].condition.notify_all();
+        task_queues[i].tasks = std::queue<std::function<void()>>();
       }
     }
     for (uint32_t i = 0; i < queue_count; ++i) {
