@@ -63,7 +63,7 @@ public:
         task_queues[i].lock.lock();
         stop = true;
         task_queues[i].tasks = std::queue<std::function<void()>>();
-        task_queues[i].has_task.store(true);
+        task_queues[i].has_task.store(false);
         task_queues[i].lock.unlock();
       }
     }
@@ -139,7 +139,9 @@ private:
           sched_yield(); // 自旋等待
         }
       }
-      task();
+      if (task) {
+        task();
+      }
     }
   }
 
