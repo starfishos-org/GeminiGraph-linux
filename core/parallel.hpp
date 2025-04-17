@@ -38,45 +38,54 @@ class SpinLock {
 class TaskQueue {
 public:
   std::queue<std::function<void()>> tasks;
+  std::atomic<uint32_t> has_task{false}; // 用于自旋等待任务
   SpinLock lock; // 替换为自定义的SpinLock
-  std::atomic<bool> has_task{false}; // 用于自旋等待任务
 };
 
 class ThreadPool {
 public:
   ThreadPool() : stop(false), thread_id_allocator(0), next_queue(0), queue_count(0) {}
 
-  ThreadPool(uint32_t thread_count) : stop(false), thread_id_allocator(0), next_queue(0), queue_count(thread_count/4) {
+  ThreadPool(uint32_t tc) : stop(false), thread_id_allocator(0), next_queue(0), queue_count(tc/4), thread_count(tc) {
     assert(thread_count <= max_threads && "Thread count exceeds max_threads");
+    for (uint32_t i = 0; i < queue_count; ++i) {
+      task_queues[i].lock.lock();
+      task_queues[i].tasks = std::queue<std::function<void()>>();
+      task_queues[i].has_task.store(false);
+      task_queues[i].lock.unlock();
+    }
     for (uint32_t i = 0; i < thread_count; ++i) {
       pthread_t thread;
       pthread_create(&thread, nullptr, ThreadPool::worker_thread, this);
       workers[i] = thread;
-    }
+    }  
   }
 
   ~ThreadPool() { destroy(); }
 
-  void destroy() {
+  void destroy()
+  {
+    stop = true;
+    for (uint32_t i = 0; i < thread_count; ++i) {
+      pthread_join(workers[i], nullptr);
+    }
     {
       for (uint32_t i = 0; i < queue_count; ++i) {
         task_queues[i].lock.lock();
-        stop = true;
         task_queues[i].tasks = std::queue<std::function<void()>>();
         task_queues[i].has_task.store(false);
         task_queues[i].lock.unlock();
       }
     }
-    for (uint32_t i = 0; i < queue_count; ++i) {
-      pthread_join(workers[i], nullptr);
-    }
     thread_id_allocator = 0;
+    thread_count = 0;
     queue_count = 0;
     stop = false;
   }
 
-  void set_thread_count(uint32_t thread_count) {
-    destroy();
+  void set_thread_count(uint32_t tc) {
+      destroy();
+      thread_count = tc;
     assert(thread_count <= max_threads && "Thread count exceeds max_threads");
     queue_count = thread_count / 4;
     for (uint32_t i = 0; i < thread_count; ++i) {
@@ -117,9 +126,9 @@ private:
     auto *pool = static_cast<ThreadPool *>(arg);
     thread_id = pool->thread_id_allocator++;
     pool->bind_cpu(thread_id);
+    TaskQueue &queue = pool->task_queues[get_task_queue_index(thread_id)];
     while (true) {
       std::function<void()> task;
-      TaskQueue &queue = pool->task_queues[get_task_queue_index(thread_id)];
       while (true) {
         queue.lock.lock();
         if (!queue.tasks.empty()) {
@@ -145,12 +154,13 @@ private:
     }
   }
 
-  static int get_task_queue_index(int thread_id) { return thread_id / 4; } 
+  static uint32_t get_task_queue_index(uint32_t td) { return td / 4; } 
 
   static constexpr uint32_t max_threads = 128;
   pthread_t workers[max_threads];
   TaskQueue task_queues[max_threads/4];
   uint32_t queue_count;
+  uint32_t thread_count;
   std::atomic<bool> stop;
   std::atomic<uint32_t> thread_id_allocator;
   std::atomic<uint32_t> next_queue;
@@ -244,7 +254,7 @@ public:
         (end - start + thread_count - 1) / thread_count, min_chunk_size);
 
     std::vector<T> results(thread_count, init);
-    std::atomic<int> remaining_tasks(thread_count);
+    std::atomic<uint32_t> remaining_tasks(thread_count);
     std::mutex completion_mutex;
     std::condition_variable completion_condition;
 
@@ -283,7 +293,7 @@ public:
   template <typename Func, typename ReduceFunc, typename T>
   static T Reduce(Func func, ReduceFunc rfunc, T init, uint32_t threads) {
     std::vector<T> results(threads, init);
-    std::atomic<int> remaining_tasks(threads);
+    std::atomic<uint32_t> remaining_tasks(threads);
     std::mutex completion_mutex;
     std::condition_variable completion_condition;
 

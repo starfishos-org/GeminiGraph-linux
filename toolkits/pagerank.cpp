@@ -161,7 +161,7 @@ int main(int argc, char ** argv) {
   bind_cpu(0);
 
   Graph<Empty> *graph;
-
+   
   uint32_t thread_count1 = (argc > 4) ? std::atoi(argv[4]) : std::thread::hardware_concurrency();
   uint32_t thread_count2 = (argc > 5) ? std::atoi(argv[5]) : thread_count1;
 
@@ -175,11 +175,11 @@ int main(int argc, char ** argv) {
   Parallel::SetThreadCount(thread_count2);
 
   compute(graph, iterations);
-  for (int run=0;run<5;run++) {
+  for (int run=0;run<3;run++) {
     compute(graph, iterations);
   }
 
   delete graph;
-  printf("Pagerank is done.\n");
+  printf("pagerank_done\n");
   return 0;
 }
