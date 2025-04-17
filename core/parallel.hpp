@@ -13,16 +13,23 @@
 #include <unistd.h>
 #include <vector>
 
+class TaskQueue {
+public:
+  std::queue<std::function<void()>> tasks;
+  std::mutex mutex;
+  std::condition_variable condition;
+};
+
 class ThreadPool {
 public:
-  ThreadPool() : stop(false), thread_id_allocator(0) {}
+  ThreadPool() : stop(false), thread_id_allocator(0), next_queue(0), queue_count(0) {}
 
-  ThreadPool(uint32_t thread_count) : stop(false), thread_id_allocator(0) {
-    workers.reserve(thread_count);
+  ThreadPool(uint32_t thread_count) : stop(false), thread_id_allocator(0), next_queue(0), queue_count(thread_count/4) {
+    assert(thread_count <= max_threads && "Thread count exceeds max_threads");
     for (uint32_t i = 0; i < thread_count; ++i) {
       pthread_t thread;
       pthread_create(&thread, nullptr, ThreadPool::worker_thread, this);
-      workers.push_back(thread);
+      workers[i] = thread;
     }
   }
 
@@ -30,37 +37,38 @@ public:
 
   void destroy() {
     {
-      std::lock_guard<std::mutex> lock(queue_mutex);
-      stop = true;
+      for (uint32_t i = 0; i < queue_count; ++i) {
+        std::lock_guard<std::mutex> lock(task_queues[i].mutex);
+        stop = true;
+        task_queues[i].condition.notify_all();
+      }
     }
-    condition.notify_all();
-    for (pthread_t &worker : workers) {
-      pthread_join(worker, nullptr);
+    for (uint32_t i = 0; i < queue_count; ++i) {
+      pthread_join(workers[i], nullptr);
     }
     thread_id_allocator = 0;
-    workers.clear();
-    while(!tasks.empty()) {
-      tasks.pop();
-    }
+    queue_count = 0;
     stop = false;
   }
 
   void set_thread_count(uint32_t thread_count) {
     destroy();
-    workers.reserve(thread_count);
+    assert(thread_count <= max_threads && "Thread count exceeds max_threads");
+    queue_count = thread_count / 4;
     for (uint32_t i = 0; i < thread_count; ++i) {
       pthread_t thread;
       pthread_create(&thread, nullptr, ThreadPool::worker_thread, this);
-      workers.push_back(thread);
+      workers[i] = thread;
     }
   }
 
   void enqueue(std::function<void()> task) {
+    uint32_t queue_index = next_queue.fetch_add(1) % queue_count;
     {
-      std::lock_guard<std::mutex> lock(queue_mutex);
-      tasks.push(std::move(task));
+      std::lock_guard<std::mutex> lock(task_queues[queue_index].mutex);
+      task_queues[queue_index].tasks.push(std::move(task));
     }
-    condition.notify_one();
+    task_queues[queue_index].condition.notify_one();
   }
 
   void bind_cpu(uint32_t cpu_id) {
@@ -86,26 +94,30 @@ private:
     pool->bind_cpu(thread_id);
     while (true) {
       std::function<void()> task;
+      TaskQueue &queue = pool->task_queues[get_task_queue_index(thread_id)];
       {
-        std::unique_lock<std::mutex> lock(pool->queue_mutex);
-        pool->condition.wait(
-            lock, [pool] { return pool->stop || !pool->tasks.empty(); });
-        if (pool->stop && pool->tasks.empty())
+        std::unique_lock<std::mutex> lock(queue.mutex);
+        queue.condition.wait(lock, [&pool, &queue] {
+          return pool->stop || !queue.tasks.empty();
+        });
+        if (pool->stop && queue.tasks.empty())
           return nullptr;
-        task = std::move(pool->tasks.front());
-        pool->tasks.pop();
+        task = std::move(queue.tasks.front());
+        queue.tasks.pop();
       }
       task();
     }
   }
 
-  std::vector<pthread_t> workers;
-  std::queue<std::function<void()>> tasks;
-  std::mutex queue_mutex;
-  std::condition_variable condition;
-  std::atomic<bool> stop;
+  static int get_task_queue_index(int thread_id) { return thread_id / 4; } 
 
+  static constexpr uint32_t max_threads = 128;
+  pthread_t workers[max_threads];
+  TaskQueue task_queues[max_threads/4];
+  uint32_t queue_count;
+  std::atomic<bool> stop;
   std::atomic<uint32_t> thread_id_allocator;
+  std::atomic<uint32_t> next_queue;
 
 public:
   static thread_local uint32_t thread_id;
