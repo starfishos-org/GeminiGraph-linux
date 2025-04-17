@@ -21,14 +21,14 @@ class SpinLock {
   
       void lock() {
           // 使用test_and_set进行自旋，直到成功获取锁
-          while (flag.test_and_set(std::memory_order_acquire)) {
+          while (flag.test_and_set()) {
               // 自旋等待，直到锁可用
           }
       }
   
       void unlock() {
           // 释放锁
-          flag.clear(std::memory_order_release);
+          flag.clear();
       }
   
   private:
@@ -63,7 +63,7 @@ public:
         task_queues[i].lock.lock();
         stop = true;
         task_queues[i].tasks = std::queue<std::function<void()>>();
-        task_queues[i].has_task.store(true, std::memory_order_release);
+        task_queues[i].has_task.store(true);
         task_queues[i].lock.unlock();
       }
     }
@@ -91,7 +91,7 @@ public:
     {
       task_queues[queue_index].lock.lock();
       task_queues[queue_index].tasks.push(std::move(task));
-      task_queues[queue_index].has_task.store(true, std::memory_order_release);
+      task_queues[queue_index].has_task.store(true);
       task_queues[queue_index].lock.unlock();
     }
   }
@@ -126,15 +126,16 @@ private:
           task = std::move(queue.tasks.front());
           queue.tasks.pop();
           if (queue.tasks.empty()) {
-            queue.has_task.store(false, std::memory_order_release);
+            queue.has_task.store(false);
           }
           queue.lock.unlock();
           break;
         }
         queue.lock.unlock();
         if (pool->stop) return nullptr;
-        while (!queue.has_task.load(std::memory_order_acquire)) {
-          if (pool->stop) return nullptr;
+        while (!queue.has_task.load()) {
+          if (pool->stop)
+            return nullptr;
           sched_yield(); // 自旋等待
         }
       }
