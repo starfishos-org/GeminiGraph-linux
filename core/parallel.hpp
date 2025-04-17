@@ -38,9 +38,8 @@ class SpinLock {
 class TaskQueue {
 public:
   std::queue<std::function<void()>> tasks;
-  std::mutex mutex;
-  std::condition_variable condition;
-  // SpinLock lock;
+  SpinLock lock; // 替换为自定义的SpinLock
+  std::atomic<bool> has_task{false}; // 用于自旋等待任务
 };
 
 class ThreadPool {
@@ -61,10 +60,11 @@ public:
   void destroy() {
     {
       for (uint32_t i = 0; i < queue_count; ++i) {
-        std::lock_guard<std::mutex> lock(task_queues[i].mutex);
+        task_queues[i].lock.lock();
         stop = true;
-        task_queues[i].condition.notify_all();
         task_queues[i].tasks = std::queue<std::function<void()>>();
+        task_queues[i].has_task.store(true, std::memory_order_release);
+        task_queues[i].lock.unlock();
       }
     }
     for (uint32_t i = 0; i < queue_count; ++i) {
@@ -89,10 +89,11 @@ public:
   void enqueue(std::function<void()> task) {
     uint32_t queue_index = next_queue.fetch_add(1) % queue_count;
     {
-      std::lock_guard<std::mutex> lock(task_queues[queue_index].mutex);
+      task_queues[queue_index].lock.lock();
       task_queues[queue_index].tasks.push(std::move(task));
+      task_queues[queue_index].has_task.store(true, std::memory_order_release);
+      task_queues[queue_index].lock.unlock();
     }
-    task_queues[queue_index].condition.notify_one();
   }
 
   void bind_cpu(uint32_t cpu_id) {
@@ -119,15 +120,23 @@ private:
     while (true) {
       std::function<void()> task;
       TaskQueue &queue = pool->task_queues[get_task_queue_index(thread_id)];
-      {
-        std::unique_lock<std::mutex> lock(queue.mutex);
-        queue.condition.wait(lock, [&pool, &queue] {
-          return pool->stop || !queue.tasks.empty();
-        });
-        if (pool->stop && queue.tasks.empty())
-          return nullptr;
-        task = std::move(queue.tasks.front());
-        queue.tasks.pop();
+      while (true) {
+        queue.lock.lock();
+        if (!queue.tasks.empty()) {
+          task = std::move(queue.tasks.front());
+          queue.tasks.pop();
+          if (queue.tasks.empty()) {
+            queue.has_task.store(false, std::memory_order_release);
+          }
+          queue.lock.unlock();
+          break;
+        }
+        queue.lock.unlock();
+        if (pool->stop) return nullptr;
+        while (!queue.has_task.load(std::memory_order_acquire)) {
+          if (pool->stop) return nullptr;
+          sched_yield(); // 自旋等待
+        }
       }
       task();
     }
