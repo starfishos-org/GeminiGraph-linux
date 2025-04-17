@@ -10,43 +10,47 @@
 #include <mutex>
 #include <pthread.h>
 #include <queue>
+#include <sched.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
-#include <thread>
-
 
 class SpinLock {
-  public:
-      SpinLock() : flag(ATOMIC_FLAG_INIT) {}
-  
-      void lock() {
-          // 使用test_and_set进行自旋，直到成功获取锁
-          while (flag.test_and_set()) {
-              // 自旋等待，直到锁可用
-          }
-      }
-  
-      void unlock() {
-          // 释放锁
-          flag.clear();
-      }
-  
-  private:
-      std::atomic_flag flag;
-  };
+public:
+  SpinLock() : flag(ATOMIC_FLAG_INIT) {}
+
+  void lock() {
+    // 使用test_and_set进行自旋，直到成功获取锁
+    while (flag.test_and_set()) {
+      sched_yield();
+    }
+  }
+
+  void unlock() {
+    // 释放锁
+    flag.clear();
+  }
+
+private:
+  std::atomic_flag flag;
+};
 
 class TaskQueue {
 public:
   std::queue<std::function<void()>> tasks;
   std::atomic<uint32_t> has_task{false}; // 用于自旋等待任务
-  SpinLock lock; // 替换为自定义的SpinLock
+  SpinLock lock;                         // 替换为自定义的SpinLock
 };
 
 class ThreadPool {
 public:
-  ThreadPool() : stop(false), thread_id_allocator(0), next_queue(0), queue_count(0) {}
+  ThreadPool()
+      : stop(false), thread_id_allocator(0), next_queue(0), queue_count(0),
+        thread_count(0) {}
 
-  ThreadPool(uint32_t tc) : stop(false), thread_id_allocator(0), next_queue(0), queue_count(tc/4), thread_count(tc) {
+  ThreadPool(uint32_t tc)
+      : stop(false), thread_id_allocator(0), next_queue(0), queue_count(tc / 4),
+        thread_count(tc) {
     assert(thread_count <= max_threads && "Thread count exceeds max_threads");
     for (uint32_t i = 0; i < queue_count; ++i) {
       task_queues[i].lock.lock();
@@ -58,24 +62,27 @@ public:
       pthread_t thread;
       pthread_create(&thread, nullptr, ThreadPool::worker_thread, this);
       workers[i] = thread;
-    }  
+    }
   }
 
   ~ThreadPool() { destroy(); }
 
-  void destroy()
-  {
+  void destroy() {
     stop = true;
+    for (uint32_t i = 0; i < queue_count; ++i) {
+      task_queues[i].lock.lock();
+      task_queues[i].has_task.store(true); // 确保线程退出自旋等待
+      task_queues[i].lock.unlock();
+    }
     for (uint32_t i = 0; i < thread_count; ++i) {
       pthread_join(workers[i], nullptr);
     }
-    {
-      for (uint32_t i = 0; i < queue_count; ++i) {
-        task_queues[i].lock.lock();
-        task_queues[i].tasks = std::queue<std::function<void()>>();
-        task_queues[i].has_task.store(false);
-        task_queues[i].lock.unlock();
-      }
+    // 清理任务队列
+    for (uint32_t i = 0; i < queue_count; ++i) {
+      task_queues[i].lock.lock();
+      task_queues[i].tasks = std::queue<std::function<void()>>();
+      task_queues[i].has_task.store(false);
+      task_queues[i].lock.unlock();
     }
     thread_id_allocator = 0;
     thread_count = 0;
@@ -84,8 +91,8 @@ public:
   }
 
   void set_thread_count(uint32_t tc) {
-      destroy();
-      thread_count = tc;
+    destroy();
+    thread_count = tc;
     assert(thread_count <= max_threads && "Thread count exceeds max_threads");
     queue_count = thread_count / 4;
     for (uint32_t i = 0; i < thread_count; ++i) {
@@ -97,12 +104,10 @@ public:
 
   void enqueue(std::function<void()> task) {
     uint32_t queue_index = next_queue.fetch_add(1) % queue_count;
-    {
-      task_queues[queue_index].lock.lock();
-      task_queues[queue_index].tasks.push(std::move(task));
-      task_queues[queue_index].has_task.store(true);
-      task_queues[queue_index].lock.unlock();
-    }
+    task_queues[queue_index].lock.lock();
+    task_queues[queue_index].tasks.push(std::move(task));
+    task_queues[queue_index].has_task.store(true);
+    task_queues[queue_index].lock.unlock();
   }
 
   void bind_cpu(uint32_t cpu_id) {
@@ -141,7 +146,8 @@ private:
           break;
         }
         queue.lock.unlock();
-        if (pool->stop) return nullptr;
+        if (pool->stop)
+          return nullptr;
         while (!queue.has_task.load()) {
           if (pool->stop)
             return nullptr;
@@ -154,11 +160,11 @@ private:
     }
   }
 
-  static uint32_t get_task_queue_index(uint32_t td) { return td / 4; } 
+  static uint32_t get_task_queue_index(uint32_t td) { return td / 4; }
 
   static constexpr uint32_t max_threads = 128;
   pthread_t workers[max_threads];
-  TaskQueue task_queues[max_threads/4];
+  TaskQueue task_queues[max_threads / 4];
   uint32_t queue_count;
   uint32_t thread_count;
   std::atomic<bool> stop;
